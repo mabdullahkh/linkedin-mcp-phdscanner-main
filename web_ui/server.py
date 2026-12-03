@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-from collections.abc import AsyncIterator
+import secrets
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,6 @@ from web_ui.mcp_client import run_lead_search
 from web_ui.user_sessions import (
     has_saved_linkedin_session,
     sign_cookie_value,
-    user_id_for_email,
     verify_cookie_value,
     worker_manager,
 )
@@ -29,12 +29,30 @@ from web_ui.user_sessions import (
 INDEX_PATH = Path(__file__).parent / "index.html"
 COOKIE_NAME = "academic_lead_uid"
 
-# In-memory job store scoped by user_id
+# In-memory job store scoped by cryptographic browser user_id
 JOBS: dict[str, dict[str, Any]] = {}
 
 
-def _current_user(request: Request) -> dict[str, str] | None:
-    return verify_cookie_value(request.cookies.get(COOKIE_NAME))
+def _get_or_mint_uid(request: Request) -> tuple[str, str | None]:
+    """Return existing verified user_id, or mint a new random unguessable one."""
+    verified = verify_cookie_value(request.cookies.get(COOKIE_NAME))
+    if verified and verified.get("user_id"):
+        return verified["user_id"], None
+    new_uid = secrets.token_hex(16)
+    cookie_val = sign_cookie_value({"user_id": new_uid})
+    return new_uid, cookie_val
+
+
+def _attach_cookie(resp: Response, cookie_val: str | None) -> Response:
+    if cookie_val:
+        resp.set_cookie(
+            key=COOKIE_NAME,
+            value=cookie_val,
+            httponly=True,
+            samesite="lax",
+            max_age=60 * 60 * 24 * 30,
+        )
+    return resp
 
 
 @contextlib.asynccontextmanager
@@ -49,82 +67,41 @@ async def lifespan(app: Starlette) -> AsyncIterator[None]:
 
 
 async def homepage(request: Request) -> HTMLResponse:
-    return HTMLResponse(INDEX_PATH.read_text(encoding="utf-8"))
-
-
-async def api_auth_me(request: Request) -> JSONResponse:
-    user = _current_user(request)
-    if not user:
-        return JSONResponse({"authenticated": False, "user": None, "linkedin": {"stored": False}})
-    li = has_saved_linkedin_session(user["user_id"])
-    return JSONResponse({"authenticated": True, "user": user, "linkedin": li})
-
-
-async def api_auth_login(request: Request) -> JSONResponse:
-    payload = await request.json()
-    email = str(payload.get("email", "")).strip().lower()
-    name = str(payload.get("name", "")).strip() or email.split("@")[0]
-    if not email or "@" not in email:
-        return JSONResponse({"error": "Please enter a valid email address."}, status_code=400)
-
-    user_id = user_id_for_email(email)
-    user_data = {"user_id": user_id, "email": email, "name": name}
-    cookie_val = sign_cookie_value(user_data)
-    li = has_saved_linkedin_session(user_id)
-
-    resp = JSONResponse({"authenticated": True, "user": user_data, "linkedin": li})
-    resp.set_cookie(
-        key=COOKIE_NAME,
-        value=cookie_val,
-        httponly=True,
-        samesite="lax",
-        max_age=60 * 60 * 24 * 30,
-    )
-    return resp
-
-
-async def api_auth_logout(request: Request) -> JSONResponse:
-    resp = JSONResponse({"authenticated": False})
-    resp.delete_cookie(COOKIE_NAME)
+    _, new_cookie = _get_or_mint_uid(request)
+    resp = HTMLResponse(INDEX_PATH.read_text(encoding="utf-8"))
+    _attach_cookie(resp, new_cookie)
     return resp
 
 
 async def api_status(request: Request) -> JSONResponse:
-    user = _current_user(request)
-    if not user:
-        return JSONResponse(
-            {
-                "authenticated": False,
-                "mcp_connected": False,
-                "linkedin": {"stored": False, "profile": False, "cookies": False},
-            }
-        )
-    li = has_saved_linkedin_session(user["user_id"])
-    return JSONResponse(
+    uid, new_cookie = _get_or_mint_uid(request)
+    li = has_saved_linkedin_session(uid)
+    resp = JSONResponse(
         {
-            "authenticated": True,
-            "user": user,
+            "browser_session_id": uid[:8],
             "mcp_connected": li["stored"],
             "linkedin": li,
         }
     )
+    _attach_cookie(resp, new_cookie)
+    return resp
 
 
 async def api_linkedin_connect(request: Request) -> JSONResponse:
-    user = _current_user(request)
-    if not user:
-        return JSONResponse({"error": "Please sign in to your workspace first."}, status_code=401)
-    result = await worker_manager.start_linkedin_login(user["user_id"])
+    uid, new_cookie = _get_or_mint_uid(request)
+    result = await worker_manager.start_linkedin_login(uid)
     status_code = 500 if result.get("status") == "login_failed" else 200
-    return JSONResponse(result, status_code=status_code)
+    resp = JSONResponse(result, status_code=status_code)
+    _attach_cookie(resp, new_cookie)
+    return resp
 
 
 async def api_linkedin_disconnect(request: Request) -> JSONResponse:
-    user = _current_user(request)
-    if not user:
-        return JSONResponse({"error": "Not signed in."}, status_code=401)
-    await worker_manager.disconnect_linkedin(user["user_id"])
-    return JSONResponse({"disconnected": True, "linkedin": {"stored": False}})
+    uid, new_cookie = _get_or_mint_uid(request)
+    await worker_manager.disconnect_linkedin(uid)
+    resp = JSONResponse({"disconnected": True, "linkedin": {"stored": False}})
+    _attach_cookie(resp, new_cookie)
+    return resp
 
 
 async def _execute_job(
@@ -147,7 +124,9 @@ async def _execute_job(
             on_progress("Starting your isolated LinkedIn MCP worker...")
             mcp_url = await worker_manager.get_or_start_worker(user_id)
         else:
-            on_progress("No LinkedIn session connected for this user; running Web/OpenAlex search only.")
+            on_progress(
+                "No LinkedIn session connected for this browser; running Web/OpenAlex search only."
+            )
 
         leads, _ = await run_lead_search(
             fields=fields,
@@ -168,12 +147,7 @@ async def _execute_job(
 
 
 async def api_search(request: Request) -> JSONResponse:
-    user = _current_user(request)
-    if not user:
-        return JSONResponse(
-            {"error": "Please sign in to your workspace first.", "code": "workspace_auth_required"},
-            status_code=401,
-        )
+    uid, new_cookie = _get_or_mint_uid(request)
 
     payload = await request.json()
     fields = [str(f).strip() for f in payload.get("fields", []) if str(f).strip()]
@@ -182,45 +156,51 @@ async def api_search(request: Request) -> JSONResponse:
     linkedin_only = bool(payload.get("linkedin_only", False))
 
     if not fields:
-        return JSONResponse({"error": "Please enter at least one research field."}, status_code=400)
+        resp = JSONResponse({"error": "Please enter at least one research field."}, status_code=400)
+        _attach_cookie(resp, new_cookie)
+        return resp
     if not countries:
-        return JSONResponse({"error": "Please enter at least one country."}, status_code=400)
+        resp = JSONResponse({"error": "Please enter at least one country."}, status_code=400)
+        _attach_cookie(resp, new_cookie)
+        return resp
 
-    li = has_saved_linkedin_session(user["user_id"])
+    li = has_saved_linkedin_session(uid)
     if linkedin_only and not li["stored"]:
-        return JSONResponse(
+        resp = JSONResponse(
             {
                 "error": "Your LinkedIn account is not connected yet. Connect LinkedIn (Email / Google) first.",
                 "code": "linkedin_login_required",
             },
             status_code=401,
         )
+        _attach_cookie(resp, new_cookie)
+        return resp
 
     job_id = str(uuid.uuid4())
     JOBS[job_id] = {
         "job_id": job_id,
-        "user_id": user["user_id"],
+        "user_id": uid,
         "status": "running",
         "logs": [
-            f"Workspace [{user['email']}]: starting search for {len(fields)} field(s) across {len(countries)} country/countries..."
+            f"Browser Session [{uid[:8]}]: starting search for {len(fields)} field(s) across {len(countries)} country/countries..."
         ],
         "leads": [],
         "xlsx_bytes": None,
         "error": None,
     }
     asyncio.create_task(
-        _execute_job(job_id, user["user_id"], fields, countries, time_range, linkedin_only)
+        _execute_job(job_id, uid, fields, countries, time_range, linkedin_only)
     )
-    return JSONResponse({"job_id": job_id, "status": "running"})
+    resp = JSONResponse({"job_id": job_id, "status": "running"})
+    _attach_cookie(resp, new_cookie)
+    return resp
 
 
 async def api_job_status(request: Request) -> JSONResponse:
-    user = _current_user(request)
-    if not user:
-        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    uid, _ = _get_or_mint_uid(request)
     job_id = request.path_params["job_id"]
     job = JOBS.get(job_id)
-    if not job or job.get("user_id") != user["user_id"]:
+    if not job or job.get("user_id") != uid:
         return JSONResponse({"error": "Job not found"}, status_code=404)
     return JSONResponse(
         {
@@ -236,12 +216,10 @@ async def api_job_status(request: Request) -> JSONResponse:
 
 
 async def api_download(request: Request) -> Response:
-    user = _current_user(request)
-    if not user:
-        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    uid, _ = _get_or_mint_uid(request)
     job_id = request.path_params["job_id"]
     job = JOBS.get(job_id)
-    if not job or job.get("user_id") != user["user_id"] or not job.get("xlsx_bytes"):
+    if not job or job.get("user_id") != uid or not job.get("xlsx_bytes"):
         return JSONResponse({"error": "Excel file not ready or job not found"}, status_code=404)
     return Response(
         content=job["xlsx_bytes"],
@@ -256,9 +234,6 @@ app = Starlette(
     lifespan=lifespan,
     routes=[
         Route("/", homepage, methods=["GET"]),
-        Route("/api/auth/me", api_auth_me, methods=["GET"]),
-        Route("/api/auth/login", api_auth_login, methods=["POST"]),
-        Route("/api/auth/logout", api_auth_logout, methods=["POST"]),
         Route("/api/status", api_status, methods=["GET"]),
         Route("/api/linkedin/connect", api_linkedin_connect, methods=["POST"]),
         Route("/api/linkedin/disconnect", api_linkedin_disconnect, methods=["POST"]),

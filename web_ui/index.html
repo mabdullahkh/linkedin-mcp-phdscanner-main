@@ -728,11 +728,6 @@
         <span>Academic Lead Agent</span>
       </div>
       <div class="nav-right">
-        <div class="status-pill" id="workspacePill">
-          <span id="workspaceUserText">Not Signed In</span>
-        </div>
-        <button type="button" class="btn-secondary" id="workspaceAuthBtn">Sign In</button>
-
         <div class="status-pill" id="mcpStatusPill">
           <span class="status-dot" id="mcpStatusDot"></span>
           <span id="mcpStatusText">LinkedIn: Not Connected</span>
@@ -934,32 +929,6 @@
     </div>
   </section>
 
-  <!-- Workspace Sign-In Modal -->
-  <div class="modal-backdrop" id="authModal">
-    <div class="modal-card">
-      <div class="card-title-row">
-        <h3 class="title-md">Sign In to Your Workspace</h3>
-        <button type="button" class="btn-icon" id="closeAuthModal">×</button>
-      </div>
-      <p class="caption">
-        Enter your email to create or resume your private workspace. Your LinkedIn session and exported Excel leads are stored isolated to your account.
-      </p>
-      <div style="display:flex;flex-direction:column;gap:12px;">
-        <div>
-          <label class="field-label" for="authEmailInput">Email Address</label>
-          <input type="email" id="authEmailInput" class="text-input" placeholder="you@university.edu" />
-        </div>
-        <div>
-          <label class="field-label" for="authNameInput">Display Name (Optional)</label>
-          <input type="text" id="authNameInput" class="text-input" placeholder="Your Name" />
-        </div>
-        <button type="button" class="btn-primary" id="submitAuthBtn" style="width:100%;margin-top:6px;">
-          Continue to Workspace
-        </button>
-      </div>
-    </div>
-  </div>
-
   <!-- LinkedIn Connect Modal -->
   <div class="modal-backdrop" id="linkedinModal">
     <div class="modal-card" id="linkedinModalCard">
@@ -997,8 +966,7 @@
 
     let fields = [...defaultFields];
     let countries = [...defaultCountries];
-    let currentUser = null;
-    let linkedinConnected = false;
+    let linkedinConnected = localStorage.getItem("academic_lead_linkedin_connected") === "true";
     let activeJobId = null;
     let pollTimer = null;
     let loginPollTimer = null;
@@ -1070,11 +1038,9 @@
     async function refreshStatus() {
       const res = await fetch("/api/status");
       const data = await res.json();
-      currentUser = data.authenticated ? data.user : null;
       linkedinConnected = Boolean(data.linkedin && data.linkedin.stored);
+      localStorage.setItem("academic_lead_linkedin_connected", linkedinConnected ? "true" : "false");
 
-      const wsText = document.getElementById("workspaceUserText");
-      const wsBtn = document.getElementById("workspaceAuthBtn");
       const schemaUser = document.getElementById("schemaUser");
       const dot = document.getElementById("mcpStatusDot");
       const liText = document.getElementById("mcpStatusText");
@@ -1082,15 +1048,7 @@
       const disconnectBtn = document.getElementById("disconnectLinkedinBtn");
       const banner = document.getElementById("onboardingBanner");
 
-      if (currentUser) {
-        wsText.textContent = currentUser.email;
-        wsBtn.textContent = "Sign Out";
-        schemaUser.textContent = `"${currentUser.email}"`;
-      } else {
-        wsText.textContent = "Not Signed In";
-        wsBtn.textContent = "Sign In";
-        schemaUser.textContent = '"guest"';
-      }
+      schemaUser.textContent = `"browser:${data.browser_session_id || "init"}"`;
 
       if (linkedinConnected) {
         dot.className = "status-dot online";
@@ -1108,49 +1066,12 @@
         liText.textContent = "LinkedIn: Not Connected";
         connectNavBtn.style.display = "inline-flex";
         disconnectBtn.style.display = "none";
-        if (currentUser) {
-          banner.classList.add("visible");
-        } else {
-          banner.classList.remove("visible");
-        }
+        banner.classList.add("visible");
       }
     }
 
-    // Workspace Auth Modal
-    document.getElementById("workspaceAuthBtn").addEventListener("click", async () => {
-      if (currentUser) {
-        await fetch("/api/auth/logout", { method: "POST" });
-        await refreshStatus();
-      } else {
-        document.getElementById("authModal").classList.add("visible");
-      }
-    });
-    document.getElementById("closeAuthModal").addEventListener("click", () => {
-      document.getElementById("authModal").classList.remove("visible");
-    });
-    document.getElementById("submitAuthBtn").addEventListener("click", async () => {
-      const email = document.getElementById("authEmailInput").value.trim();
-      const name = document.getElementById("authNameInput").value.trim();
-      const res = await fetch("/api/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, name })
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        alert(data.error || "Sign in failed");
-        return;
-      }
-      document.getElementById("authModal").classList.remove("visible");
-      await refreshStatus();
-    });
-
     // LinkedIn Connect Modal
     function openLinkedinModal() {
-      if (!currentUser) {
-        document.getElementById("authModal").classList.add("visible");
-        return;
-      }
       document.getElementById("linkedinModal").classList.add("visible");
     }
     document.getElementById("connectLinkedinNavBtn").addEventListener("click", openLinkedinModal);
@@ -1284,10 +1205,6 @@
     }
 
     document.getElementById("runSearchBtn").addEventListener("click", async () => {
-      if (!currentUser) {
-        document.getElementById("authModal").classList.add("visible");
-        return;
-      }
       const cleanFields = fields.map((f) => f.trim()).filter(Boolean);
       const cleanCountries = countries.map((c) => c.trim()).filter(Boolean);
       const timeRange = document.getElementById("timeRangeSelect").value;
@@ -1321,9 +1238,7 @@
       if (!res.ok) {
         btn.disabled = false;
         document.getElementById("loadingPanel").classList.remove("visible");
-        if (data.code === "workspace_auth_required") {
-          document.getElementById("authModal").classList.add("visible");
-        } else if (data.code === "linkedin_login_required") {
+        if (data.code === "linkedin_login_required") {
           openLinkedinModal();
         } else {
           alert(data.error || "Failed to start search");
