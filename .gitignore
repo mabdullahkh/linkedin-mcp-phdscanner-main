@@ -214,3 +214,6 @@ scripts/snapshot_dumps/
 
 # Debug artifacts
 .debug/
+
+# Web UI session data, secrets, profiles, and downloaded browser binaries
+web_ui_data/
