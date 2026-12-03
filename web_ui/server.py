@@ -11,11 +11,14 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+import httpx2 as httpx
 import uvicorn
+import websockets
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
-from starlette.routing import Route
+from starlette.routing import Route, WebSocketRoute
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from web_ui.excel_export import build_leads_workbook
 from web_ui.mcp_client import run_lead_search
@@ -76,6 +79,8 @@ async def homepage(request: Request) -> HTMLResponse:
 async def api_status(request: Request) -> JSONResponse:
     uid, new_cookie = _get_or_mint_uid(request)
     li = has_saved_linkedin_session(uid)
+    if li["stored"] and worker_manager.get_login_ws_port(uid) is None:
+        await worker_manager._cleanup_login_session(uid)
     resp = JSONResponse(
         {
             "browser_session_id": uid[:8],
@@ -85,6 +90,74 @@ async def api_status(request: Request) -> JSONResponse:
     )
     _attach_cookie(resp, new_cookie)
     return resp
+
+
+async def novnc_http_proxy(request: Request) -> Response:
+    uid, _ = _get_or_mint_uid(request)
+    ws_port = worker_manager.get_login_ws_port(uid)
+    if not ws_port:
+        return Response("No active noVNC login session", status_code=404)
+    subpath = request.path_params.get("path", "login.html")
+    target = f"http://127.0.0.1:{ws_port}/{subpath}"
+    if request.url.query:
+        target = f"{target}?{request.url.query}"
+    async with httpx.AsyncClient() as client:
+        upstream = await client.get(target, timeout=10.0)
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        media_type=upstream.headers.get("content-type", "application/octet-stream"),
+    )
+
+
+async def novnc_ws_proxy(websocket: WebSocket) -> None:
+    verified = verify_cookie_value(websocket.cookies.get(COOKIE_NAME))
+    uid = verified.get("user_id") if verified else None
+    ws_port = worker_manager.get_login_ws_port(uid) if uid else None
+    if not ws_port:
+        await websocket.close(code=4404)
+        return
+
+    subprotocols = websocket.headers.get("sec-websocket-protocol", "")
+    chosen = "binary" if "binary" in subprotocols else None
+    await websocket.accept(subprotocol=chosen)
+
+    try:
+        async with websockets.connect(
+            f"ws://127.0.0.1:{ws_port}/websockify",
+            subprotocols=["binary"] if chosen else None,
+        ) as upstream:
+            async def client_to_upstream() -> None:
+                try:
+                    while True:
+                        msg = await websocket.receive()
+                        if msg.get("bytes") is not None:
+                            await upstream.send(msg["bytes"])
+                        elif msg.get("text") is not None:
+                            await upstream.send(msg["text"])
+                except WebSocketDisconnect:
+                    pass
+
+            async def upstream_to_client() -> None:
+                try:
+                    async for data in upstream:
+                        if isinstance(data, bytes):
+                            await websocket.send_bytes(data)
+                        else:
+                            await websocket.send_text(data)
+                except Exception:
+                    pass
+
+            t1 = asyncio.create_task(client_to_upstream())
+            t2 = asyncio.create_task(upstream_to_client())
+            _, pending = await asyncio.wait(
+                [t1, t2], return_when=asyncio.FIRST_COMPLETED
+            )
+            for p in pending:
+                p.cancel()
+    except Exception:
+        with contextlib.suppress(Exception):
+            await websocket.close()
 
 
 async def api_linkedin_connect(request: Request) -> JSONResponse:
@@ -240,6 +313,8 @@ app = Starlette(
         Route("/api/search", api_search, methods=["POST"]),
         Route("/api/jobs/{job_id}", api_job_status, methods=["GET"]),
         Route("/api/download/{job_id}", api_download, methods=["GET"]),
+        WebSocketRoute("/novnc/websockify", novnc_ws_proxy),
+        Route("/novnc/{path:path}", novnc_http_proxy, methods=["GET"]),
     ],
 )
 

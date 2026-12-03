@@ -98,6 +98,16 @@ def has_saved_linkedin_session(user_id: str) -> dict[str, bool]:
     }
 
 
+DEFAULT_MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+
+def _apply_browser_env(env: dict[str, str], pdir: Path) -> None:
+    env["AUTO_IMPORT_FROM_BROWSER"] = "false"
+    env["USER_DATA_DIR"] = str(pdir)
+    if not env.get("CHROME_PATH") and Path(DEFAULT_MAC_CHROME).exists():
+        env["CHROME_PATH"] = DEFAULT_MAC_CHROME
+
+
 def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -113,13 +123,40 @@ class UserWorker:
     last_active: float = field(default_factory=time.monotonic)
 
 
+@dataclass
+class UserLoginSession:
+    user_id: str
+    login_proc: asyncio.subprocess.Process
+    ws_port: int | None = None
+    aux_procs: list[asyncio.subprocess.Process] = field(default_factory=list)
+
+
 class UserWorkerManager:
     """Manages isolated per-user linkedin_mcp_server workers and login flows."""
 
     def __init__(self) -> None:
         self._workers: dict[str, UserWorker] = {}
-        self._login_procs: dict[str, asyncio.subprocess.Process] = {}
+        self._login_sessions: dict[str, UserLoginSession] = {}
+        self._next_display = 100
         self._lock = asyncio.Lock()
+
+    def get_login_ws_port(self, user_id: str) -> int | None:
+        sess = self._login_sessions.get(user_id)
+        if sess and sess.login_proc.returncode is None:
+            return sess.ws_port
+        return None
+
+    async def _cleanup_login_session(self, user_id: str) -> None:
+        sess = self._login_sessions.pop(user_id, None)
+        if not sess:
+            return
+        for proc in [sess.login_proc, *sess.aux_procs]:
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
 
     async def get_or_start_worker(self, user_id: str) -> str:
         """Return the MCP URL for this user's dedicated linkedin_mcp_server."""
@@ -132,9 +169,7 @@ class UserWorkerManager:
             port = _find_free_port()
             pdir = user_profile_dir(user_id)
             env = os.environ.copy()
-            # Never import host machine browser cookies in multi-user mode!
-            env["AUTO_IMPORT_FROM_BROWSER"] = "false"
-            env["USER_DATA_DIR"] = str(pdir)
+            _apply_browser_env(env, pdir)
 
             wlog_path = pdir.parent / "worker.log"
             wlog_file = open(wlog_path, "w", encoding="utf-8")
@@ -222,21 +257,74 @@ class UserWorkerManager:
                 except asyncio.TimeoutError:
                     worker.process.kill()
 
-            existing_login = self._login_procs.get(user_id)
-            if existing_login and existing_login.returncode is None:
+            existing = self._login_sessions.get(user_id)
+            if existing and existing.login_proc.returncode is None:
                 return {
                     "status": "login_in_progress",
                     "mode": "novnc" if USE_LOGIN_VIEWER else "desktop_browser",
-                    "viewer_url": "/novnc/login.html" if USE_LOGIN_VIEWER else None,
+                    "viewer_url": (
+                        "/novnc/login.html?path=novnc/websockify&autoconnect=1&resize=scale"
+                        if USE_LOGIN_VIEWER
+                        else None
+                    ),
                     "message": "A LinkedIn login window is already open for your workspace. Complete sign-in (Email, Google, or 2FA) in the browser.",
                 }
+            await self._cleanup_login_session(user_id)
 
             pdir = user_profile_dir(user_id)
             env = os.environ.copy()
-            env["USER_DATA_DIR"] = str(pdir)
-            env["AUTO_IMPORT_FROM_BROWSER"] = "false"
+            _apply_browser_env(env, pdir)
 
-            # Launch the Chromium login window immediately without blocking on Keychain/auto-import
+            aux_procs: list[asyncio.subprocess.Process] = []
+            ws_port: int | None = None
+
+            if USE_LOGIN_VIEWER:
+                disp_num = self._next_display
+                self._next_display = 100 if self._next_display >= 199 else self._next_display + 1
+                disp = f":{disp_num}"
+                vnc_port = _find_free_port()
+                ws_port = _find_free_port()
+
+                xvfb = await asyncio.create_subprocess_exec(
+                    "Xvfb", disp, "-screen", "0", "1280x800x24",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                aux_procs.append(xvfb)
+                await asyncio.sleep(0.4)
+
+                ob_env = env.copy()
+                ob_env["DISPLAY"] = disp
+                openbox = await asyncio.create_subprocess_exec(
+                    "openbox",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env=ob_env,
+                )
+                aux_procs.append(openbox)
+
+                x11vnc = await asyncio.create_subprocess_exec(
+                    "x11vnc", "-display", disp, "-rfbport", str(vnc_port),
+                    "-localhost", "-nopw", "-forever", "-shared",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                aux_procs.append(x11vnc)
+
+                websockify = await asyncio.create_subprocess_exec(
+                    "websockify", "--web", "/usr/share/novnc",
+                    f"127.0.0.1:{ws_port}", f"127.0.0.1:{vnc_port}",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                aux_procs.append(websockify)
+                env["DISPLAY"] = disp
+                env["HEADLESS"] = "false"
+
             args = [
                 sys.executable,
                 "-m",
@@ -246,11 +334,8 @@ class UserWorkerManager:
                 "--claim-profile-root",
                 "--user-data-dir",
                 str(pdir),
+                "--login",
             ]
-            if USE_LOGIN_VIEWER:
-                args.append("--login-viewer")
-            else:
-                args.append("--login")
 
             log_path = pdir.parent / "login.log"
             log_file = open(log_path, "w", encoding="utf-8")
@@ -262,12 +347,17 @@ class UserWorkerManager:
                 env=env,
             )
             log_file.close()
-            self._login_procs[user_id] = proc
+            self._login_sessions[user_id] = UserLoginSession(
+                user_id=user_id,
+                login_proc=proc,
+                ws_port=ws_port,
+                aux_procs=aux_procs,
+            )
 
             # Verify the login process did not exit immediately with an error
             await asyncio.sleep(1.5)
             if proc.returncode is not None:
-                self._login_procs.pop(user_id, None)
+                await self._cleanup_login_session(user_id)
                 err_tail = log_path.read_text(encoding="utf-8", errors="replace")[-600:]
                 return {
                     "status": "login_failed",
@@ -278,22 +368,25 @@ class UserWorkerManager:
             return {
                 "status": "login_started",
                 "mode": "novnc" if USE_LOGIN_VIEWER else "desktop_browser",
-                "viewer_url": "/novnc/login.html" if USE_LOGIN_VIEWER else None,
-                "message": "LinkedIn login window launched for your workspace. Sign in using Email or Continue with Google, then click Check Connection.",
+                "viewer_url": (
+                    "/novnc/login.html?path=novnc/websockify&autoconnect=1&resize=scale"
+                    if USE_LOGIN_VIEWER
+                    else None
+                ),
+                "message": "LinkedIn login window launched for your workspace. Sign in using Email or Continue with Google.",
             }
 
     async def disconnect_linkedin(self, user_id: str) -> None:
         """Stop user's worker/login and clear their saved LinkedIn session."""
         async with self._lock:
-            for pool in (self._workers, self._login_procs):
-                entry = pool.pop(user_id, None)
-                proc = entry.process if isinstance(entry, UserWorker) else entry
-                if proc and proc.returncode is None:
-                    proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=5.0)
-                    except asyncio.TimeoutError:
-                        proc.kill()
+            worker = self._workers.pop(user_id, None)
+            if worker and worker.process.returncode is None:
+                worker.process.terminate()
+                try:
+                    await asyncio.wait_for(worker.process.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    worker.process.kill()
+            await self._cleanup_login_session(user_id)
             pdir = user_profile_dir(user_id)
             auth_root = pdir.parent
             if auth_root.exists():

@@ -19,7 +19,8 @@ RUN patchright install-deps chromium && \
         tini xvfb openbox x11vnc novnc websockify && \
     rm -rf /var/lib/apt/lists/*
 
-ENV DISPLAY=:99
+COPY --chmod=644 scripts/login-viewer.html /usr/share/novnc/login.html
+
 ENV WEB_UI_HOST=0.0.0.0
 ENV WEB_UI_PORT=8080
 ENV WEB_UI_DATA_DIR=/data/sessions
@@ -29,4 +30,4 @@ ENV AUTO_IMPORT_FROM_BROWSER=false
 EXPOSE 8080
 
 ENTRYPOINT ["tini", "--"]
-CMD ["sh", "-c", "Xvfb :99 -screen 0 1280x800x24 & openbox & python -m web_ui.server"]
+CMD ["python", "-m", "web_ui.server"]

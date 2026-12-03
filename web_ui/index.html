@@ -1098,6 +1098,16 @@
           await refreshStatus();
           return;
         }
+        if (data.viewer_url) {
+          document.getElementById("linkedinModal").classList.add("visible");
+          document.getElementById("linkedinModalCard").classList.add("wide");
+          const statusBox = document.getElementById("linkedinModalStatus");
+          statusBox.style.display = "block";
+          statusBox.textContent = `> ${data.message}`;
+          const frame = document.getElementById("novncFrame");
+          frame.src = data.viewer_url;
+          frame.style.display = "block";
+        }
         liText.textContent = "LinkedIn: Waiting for sign-in...";
         navBtn.textContent = "Waiting for Login...";
         bannerBtn.textContent = "Waiting for Sign-In...";
