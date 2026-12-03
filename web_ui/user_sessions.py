@@ -199,6 +199,17 @@ class UserWorkerManager:
                 await asyncio.sleep(0.4)
         raise TimeoutError("Timed out waiting for user's LinkedIn MCP worker to start")
 
+    async def stop_worker(self, user_id: str) -> None:
+        """Terminate an active worker for this user without deleting their saved session."""
+        async with self._lock:
+            worker = self._workers.pop(user_id, None)
+            if worker and worker.process.returncode is None:
+                worker.process.terminate()
+                try:
+                    await asyncio.wait_for(worker.process.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    worker.process.kill()
+
     async def start_linkedin_login(self, user_id: str) -> dict[str, Any]:
         """Start an isolated Chromium login session for this specific user."""
         async with self._lock:

@@ -15,9 +15,11 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
-from starlette.routing import Route
+from starlette.routing import Route, WebSocketRoute
+from starlette.websockets import WebSocket
 
 from web_ui.excel_export import build_leads_workbook
+from web_ui.login_stream import handle_linkedin_login_ws
 from web_ui.mcp_client import run_lead_search
 from web_ui.user_sessions import (
     has_saved_linkedin_session,
@@ -230,6 +232,14 @@ async def api_download(request: Request) -> Response:
     )
 
 
+async def ws_linkedin_login(websocket: WebSocket) -> None:
+    verified = verify_cookie_value(websocket.cookies.get(COOKIE_NAME))
+    if not verified or not verified.get("user_id"):
+        await websocket.close(code=4401)
+        return
+    await handle_linkedin_login_ws(websocket, verified["user_id"])
+
+
 app = Starlette(
     lifespan=lifespan,
     routes=[
@@ -240,6 +250,7 @@ app = Starlette(
         Route("/api/search", api_search, methods=["POST"]),
         Route("/api/jobs/{job_id}", api_job_status, methods=["GET"]),
         Route("/api/download/{job_id}", api_download, methods=["GET"]),
+        WebSocketRoute("/ws/linkedin-login", ws_linkedin_login),
     ],
 )
 
