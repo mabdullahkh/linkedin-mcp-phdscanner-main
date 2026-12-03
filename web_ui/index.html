@@ -687,25 +687,6 @@
       margin-top: 16px;
     }
 
-    .login-canvas-wrap {
-      display: none;
-      margin-top: 12px;
-      border: 1px solid var(--hairline-strong);
-      border-radius: var(--radius-md);
-      background: var(--canvas);
-      overflow: hidden;
-    }
-
-    .login-canvas-wrap.visible { display: block; }
-
-    .login-canvas {
-      width: 100%;
-      height: auto;
-      display: block;
-      cursor: pointer;
-      outline: none;
-    }
-
     .footer {
       border-top: 1px solid var(--hairline);
       padding: 36px 0;
@@ -959,9 +940,7 @@
         Click below to launch an isolated Chromium browser session for your workspace. You can sign in with <strong>Email/Password</strong>, <strong>Continue with Google (Gmail)</strong>, and complete any <strong>2FA or CAPTCHA</strong>. Your session is saved only for your account.
       </p>
       <div id="linkedinModalStatus" class="log-box" style="display:none;margin-bottom:14px;"></div>
-      <div id="loginCanvasWrap" class="login-canvas-wrap">
-        <canvas id="loginCanvas" class="login-canvas" width="920" height="640" tabindex="0"></canvas>
-      </div>
+      <iframe id="novncFrame" class="novnc-frame" style="display:none;"></iframe>
       <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:16px;">
         <button type="button" class="btn-primary" id="launchLinkedinLoginBtn">Launch LinkedIn Sign-In</button>
         <button type="button" class="btn-secondary" id="checkLinkedinBtn">Check Connection</button>
@@ -991,7 +970,6 @@
     let activeJobId = null;
     let pollTimer = null;
     let loginPollTimer = null;
-    let loginWs = null;
 
     const fieldsList = document.getElementById("fieldsList");
     const countriesList = document.getElementById("countriesList");
@@ -1098,43 +1076,9 @@
     }
     document.getElementById("connectLinkedinNavBtn").addEventListener("click", openLinkedinModal);
     document.getElementById("connectLinkedinBannerBtn").addEventListener("click", openLinkedinModal);
-    function closeLinkedinModalCleanup() {
+    document.getElementById("closeLinkedinModal").addEventListener("click", () => {
       document.getElementById("linkedinModal").classList.remove("visible");
-      document.getElementById("loginCanvasWrap").classList.remove("visible");
-      document.getElementById("linkedinModalCard").classList.remove("wide");
       if (loginPollTimer) { clearInterval(loginPollTimer); loginPollTimer = null; }
-      if (loginWs) { loginWs.close(); loginWs = null; }
-    }
-
-    document.getElementById("closeLinkedinModal").addEventListener("click", closeLinkedinModalCleanup);
-
-    const loginCanvas = document.getElementById("loginCanvas");
-    const loginCtx = loginCanvas.getContext("2d");
-
-    loginCanvas.addEventListener("click", (e) => {
-      loginCanvas.focus();
-      if (!loginWs || loginWs.readyState !== WebSocket.OPEN) return;
-      const rect = loginCanvas.getBoundingClientRect();
-      const x = ((e.clientX - rect.left) / rect.width) * 920;
-      const y = ((e.clientY - rect.top) / rect.height) * 640;
-      loginWs.send(JSON.stringify({ type: "click", x, y }));
-    });
-
-    loginCanvas.addEventListener("wheel", (e) => {
-      if (!loginWs || loginWs.readyState !== WebSocket.OPEN) return;
-      e.preventDefault();
-      loginWs.send(JSON.stringify({ type: "wheel", dx: e.deltaX, dy: e.deltaY }));
-    }, { passive: false });
-
-    loginCanvas.addEventListener("keydown", (e) => {
-      if (!loginWs || loginWs.readyState !== WebSocket.OPEN) return;
-      if (e.metaKey || e.ctrlKey) return;
-      e.preventDefault();
-      if (e.key.length === 1) {
-        loginWs.send(JSON.stringify({ type: "type", text: e.key }));
-      } else {
-        loginWs.send(JSON.stringify({ type: "key", key: e.key }));
-      }
     });
 
     document.getElementById("launchLinkedinLoginBtn").addEventListener("click", async () => {
@@ -1142,40 +1086,27 @@
       const btn = document.getElementById("launchLinkedinLoginBtn");
       btn.disabled = true;
       statusBox.style.display = "block";
-      statusBox.textContent = "> Opening in-browser LinkedIn login popup...";
-
-      if (loginWs) { loginWs.close(); loginWs = null; }
-
-      document.getElementById("linkedinModalCard").classList.add("wide");
-      document.getElementById("loginCanvasWrap").classList.add("visible");
-
-      const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      loginWs = new WebSocket(`${proto}//${location.host}/ws/linkedin-login`);
-
-      loginWs.onmessage = async (event) => {
-        const msg = JSON.parse(event.data);
-        if (msg.type === "frame") {
-          const img = new Image();
-          img.onload = () => {
-            loginCtx.drawImage(img, 0, 0, 920, 640);
-          };
-          img.src = "data:image/jpeg;base64," + msg.data;
-        } else if (msg.type === "status") {
-          statusBox.textContent = `> ${msg.message}`;
-        } else if (msg.type === "connected") {
-          statusBox.textContent = `> ${msg.message}`;
-          btn.disabled = false;
-          await refreshStatus();
-          closeLinkedinModalCleanup();
-        } else if (msg.type === "error") {
-          statusBox.textContent = `> Error: ${msg.message}`;
-          btn.disabled = false;
-        }
-      };
-
-      loginWs.onclose = () => {
-        btn.disabled = false;
-      };
+      statusBox.textContent = "> Checking local browser for an existing LinkedIn session (or opening login window)...";
+      const res = await fetch("/api/linkedin/connect", { method: "POST" });
+      const data = await res.json();
+      btn.disabled = false;
+      if (!res.ok) {
+        statusBox.textContent = `> Error: ${data.error || "Could not start login"}`;
+        return;
+      }
+      statusBox.textContent = `> ${data.message}`;
+      if (data.status === "imported") {
+        await refreshStatus();
+        return;
+      }
+      if (data.viewer_url) {
+        document.getElementById("linkedinModalCard").classList.add("wide");
+        const frame = document.getElementById("novncFrame");
+        frame.src = data.viewer_url;
+        frame.style.display = "block";
+      }
+      if (loginPollTimer) clearInterval(loginPollTimer);
+      loginPollTimer = setInterval(refreshStatus, 2500);
     });
 
     document.getElementById("checkLinkedinBtn").addEventListener("click", refreshStatus);
