@@ -399,6 +399,7 @@ async def run_lead_search(
     time_range: str,
     linkedin_only: bool,
     progress_cb: Any = None,
+    mcp_url: str = DEFAULT_MCP_URL,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Run LinkedIn MCP (and optionally Web/OpenAlex) searches across fields & countries."""
     logs: list[str] = []
@@ -411,7 +412,7 @@ async def run_lead_search(
             progress_cb(msg)
 
     date_posted = _map_linkedin_date_posted(time_range)
-    mcp_client = LinkedInMCPClient()
+    mcp_client = LinkedInMCPClient(mcp_url=mcp_url)
 
     async with httpx.AsyncClient() as client:
         # 1. LinkedIn MCP search_posts

@@ -1,0 +1,32 @@
+FROM python:3.13-slim-bookworm
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-install-project --no-dev --no-editable --compile-bytecode
+
+COPY . .
+RUN uv pip install --python /app/.venv/bin/python --no-deps --compile-bytecode . && \
+    uv pip install --python /app/.venv/bin/python openpyxl
+
+ENV PATH="/app/.venv/bin:$PATH"
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/patchright
+
+RUN patchright install-deps chromium && \
+    patchright install chromium --no-shell && \
+    apt-get update && apt-get install -y --no-install-recommends \
+        tini xvfb openbox x11vnc novnc websockify && \
+    rm -rf /var/lib/apt/lists/*
+
+ENV DISPLAY=:99
+ENV WEB_UI_HOST=0.0.0.0
+ENV WEB_UI_PORT=8080
+ENV WEB_UI_DATA_DIR=/data/sessions
+ENV WEB_UI_USE_LOGIN_VIEWER=true
+ENV AUTO_IMPORT_FROM_BROWSER=false
+
+EXPOSE 8080
+
+ENTRYPOINT ["tini", "--"]
+CMD ["sh", "-c", "Xvfb :99 -screen 0 1280x800x24 & openbox & python -m web_ui.server"]

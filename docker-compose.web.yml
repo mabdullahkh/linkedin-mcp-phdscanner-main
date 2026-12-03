@@ -1,0 +1,18 @@
+services:
+  academic-lead-ui:
+    build:
+      context: .
+      dockerfile: web_ui/Dockerfile.web
+    ports:
+      - "8080:8080"
+    volumes:
+      - user_sessions:/data/sessions
+    environment:
+      - WEB_UI_SECRET=${WEB_UI_SECRET:-change-me-in-production}
+      - WEB_UI_WORKER_IDLE_SECONDS=600
+      - WEB_UI_USE_LOGIN_VIEWER=true
+      - AUTO_IMPORT_FROM_BROWSER=false
+    restart: unless-stopped
+
+volumes:
+  user_sessions:
