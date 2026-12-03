@@ -1070,12 +1070,50 @@
       }
     }
 
-    // LinkedIn Connect Modal
-    function openLinkedinModal() {
-      document.getElementById("linkedinModal").classList.add("visible");
+    async function startDirectLinkedinLogin() {
+      const navBtn = document.getElementById("connectLinkedinNavBtn");
+      const bannerBtn = document.getElementById("connectLinkedinBannerBtn");
+      const liText = document.getElementById("mcpStatusText");
+      const origNav = navBtn.textContent;
+      const origBanner = bannerBtn.textContent;
+      navBtn.disabled = true;
+      bannerBtn.disabled = true;
+      navBtn.textContent = "Opening LinkedIn...";
+      bannerBtn.textContent = "Opening LinkedIn...";
+      liText.textContent = "LinkedIn: Opening login...";
+
+      try {
+        const res = await fetch("/api/linkedin/connect", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) {
+          alert(data.error || "Could not launch LinkedIn login");
+          navBtn.disabled = false;
+          bannerBtn.disabled = false;
+          navBtn.textContent = origNav;
+          bannerBtn.textContent = origBanner;
+          liText.textContent = "LinkedIn: Not Connected";
+          return;
+        }
+        if (data.status === "imported") {
+          await refreshStatus();
+          return;
+        }
+        liText.textContent = "LinkedIn: Waiting for sign-in...";
+        navBtn.textContent = "Waiting for Login...";
+        bannerBtn.textContent = "Waiting for Sign-In...";
+        if (loginPollTimer) clearInterval(loginPollTimer);
+        loginPollTimer = setInterval(refreshStatus, 2000);
+      } catch (err) {
+        alert("Failed to launch LinkedIn login");
+        navBtn.disabled = false;
+        bannerBtn.disabled = false;
+        navBtn.textContent = origNav;
+        bannerBtn.textContent = origBanner;
+      }
     }
-    document.getElementById("connectLinkedinNavBtn").addEventListener("click", openLinkedinModal);
-    document.getElementById("connectLinkedinBannerBtn").addEventListener("click", openLinkedinModal);
+
+    document.getElementById("connectLinkedinNavBtn").addEventListener("click", startDirectLinkedinLogin);
+    document.getElementById("connectLinkedinBannerBtn").addEventListener("click", startDirectLinkedinLogin);
     document.getElementById("closeLinkedinModal").addEventListener("click", () => {
       document.getElementById("linkedinModal").classList.remove("visible");
       if (loginPollTimer) { clearInterval(loginPollTimer); loginPollTimer = null; }
@@ -1218,7 +1256,7 @@
       const linkedinOnly = document.getElementById("linkedinOnlyCheckbox").checked;
 
       if (linkedinOnly && !linkedinConnected) {
-        openLinkedinModal();
+        startDirectLinkedinLogin();
         return;
       }
 
@@ -1246,7 +1284,7 @@
         btn.disabled = false;
         document.getElementById("loadingPanel").classList.remove("visible");
         if (data.code === "linkedin_login_required") {
-          openLinkedinModal();
+          startDirectLinkedinLogin();
         } else {
           alert(data.error || "Failed to start search");
         }
