@@ -1083,15 +1083,22 @@
 
     document.getElementById("launchLinkedinLoginBtn").addEventListener("click", async () => {
       const statusBox = document.getElementById("linkedinModalStatus");
+      const btn = document.getElementById("launchLinkedinLoginBtn");
+      btn.disabled = true;
       statusBox.style.display = "block";
-      statusBox.textContent = "> Launching isolated LinkedIn login browser for your workspace...";
+      statusBox.textContent = "> Checking local browser for an existing LinkedIn session (or opening login popup)...";
       const res = await fetch("/api/linkedin/connect", { method: "POST" });
       const data = await res.json();
+      btn.disabled = false;
       if (!res.ok) {
         statusBox.textContent = `> Error: ${data.error || "Could not start login"}`;
         return;
       }
       statusBox.textContent = `> ${data.message}`;
+      if (data.status === "imported") {
+        await refreshStatus();
+        return;
+      }
       if (data.viewer_url) {
         document.getElementById("linkedinModalCard").classList.add("wide");
         const frame = document.getElementById("novncFrame");

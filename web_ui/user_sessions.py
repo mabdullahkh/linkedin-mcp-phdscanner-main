@@ -222,9 +222,42 @@ class UserWorkerManager:
 
             pdir = user_profile_dir(user_id)
             env = os.environ.copy()
-            env["AUTO_IMPORT_FROM_BROWSER"] = "false"
             env["USER_DATA_DIR"] = str(pdir)
 
+            # 1. In local desktop mode, first try importing an existing session from a local browser
+            if not USE_LOGIN_VIEWER:
+                import_log = pdir.parent / "import.log"
+                with open(import_log, "w", encoding="utf-8") as ilog:
+                    import_proc = await asyncio.create_subprocess_exec(
+                        sys.executable,
+                        "-m",
+                        "linkedin_mcp_server",
+                        "--no-daemon",
+                        "--claim-profile-root",
+                        "--user-data-dir",
+                        str(pdir),
+                        "--import-from-browser",
+                        "auto",
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=ilog,
+                        stderr=asyncio.subprocess.STDOUT,
+                        env=env,
+                    )
+                try:
+                    await asyncio.wait_for(import_proc.wait(), timeout=20.0)
+                except asyncio.TimeoutError:
+                    import_proc.kill()
+                    await import_proc.wait()
+
+                if import_proc.returncode == 0 and has_saved_linkedin_session(user_id)["stored"]:
+                    return {
+                        "status": "imported",
+                        "mode": "browser_import",
+                        "message": "Imported your already-logged-in LinkedIn session from your browser!",
+                    }
+
+            # 2. Fallback: open the popup Chromium login window (or noVNC viewer in cloud mode)
+            env["AUTO_IMPORT_FROM_BROWSER"] = "false"
             args = [
                 sys.executable,
                 "-m",
